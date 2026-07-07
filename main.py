@@ -1,176 +1,252 @@
 #!/usr/bin/env python3
 """
-APK Forensics Tool — Static analysis for C2, exfiltration & suspicious behaviour.
-Usage: python main.py <path_to_apk>
+APK Forensics Tool — Modular static analysis pipeline.
+Detects 30+ IOCs across permissions, C2 infrastructure, API abuse, and obfuscation.
+Exports findings to structured JSON and HTML triage reports.
+Integrates JADX-CLI decompilation for source-level review of obfuscated samples.
+
+Usage: python main.py <path.apk> [--json] [--html] [--jadx /path/to/jadx] [--out DIR]
 """
 
-import sys
-import os
-import re
-import zipfile
-import traceback
-import hashlib
+import sys, os, re, zipfile, json, hashlib, subprocess, shutil, traceback, argparse
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
 from typing import List, Dict, Tuple, Optional
+from datetime import datetime, timezone
 
-# ── Colour helpers ────────────────────────────────────────────────────────────
-RESET  = "\033[0m"
-BOLD   = "\033[1m"
-RED    = "\033[91m"
-YELLOW = "\033[93m"
-GREEN  = "\033[92m"
-CYAN   = "\033[96m"
-GRAY   = "\033[90m"
-WHITE  = "\033[97m"
-MAGENTA= "\033[95m"
+# ── COLOUR HELPERS ───────────────────────────────────────────────────────────
+RESET="\033[0m"; BOLD="\033[1m"; RED="\033[91m"; YELLOW="\033[93m"
+GREEN="\033[92m"; CYAN="\033[96m"; GRAY="\033[90m"; MAGENTA="\033[95m"
 
-def col(text, colour): return f"{colour}{text}{RESET}"
-def bold(text):        return col(text, BOLD)
-def red(text):         return col(text, RED)
-def yellow(text):      return col(text, YELLOW)
-def green(text):       return col(text, GREEN)
-def cyan(text):        return col(text, CYAN)
-def gray(text):        return col(text, GRAY)
-def magenta(text):     return col(text, MAGENTA)
+def col(t, c): return f"{c}{t}{RESET}"
+def bold(t): return col(t, BOLD)
+def red(t): return col(t, RED)
+def yellow(t): return col(t, YELLOW)
+def green(t): return col(t, GREEN)
+def cyan(t): return col(t, CYAN)
+def gray(t): return col(t, GRAY)
 
+# ══════════════════════════════════════════════════════════════════════════════
+# IOC CATALOGUE (30+ indicators)
+# ══════════════════════════════════════════════════════════════════════════════
 
-# ── Risk catalogue ────────────────────────────────────────────────────────────
+# FR-3 Dangerous permissions (each = 1 IOC)
 DANGEROUS_PERMISSIONS: Dict[str, int] = {
-    "INTERNET":                       1,
-    "READ_SMS":                       3,
-    "RECEIVE_SMS":                    3,
-    "SEND_SMS":                       3,
-    "READ_CONTACTS":                  2,
-    "WRITE_CONTACTS":                 2,
-    "ACCESS_FINE_LOCATION":           3,
-    "ACCESS_COARSE_LOCATION":         2,
-    "RECORD_AUDIO":                   4,
-    "CAMERA":                         3,
-    "READ_CALL_LOG":                  3,
-    "WRITE_CALL_LOG":                 3,
-    "PROCESS_OUTGOING_CALLS":         3,
-    "READ_PHONE_STATE":               2,
-    "CALL_PHONE":                     2,
-    "READ_EXTERNAL_STORAGE":          2,
-    "WRITE_EXTERNAL_STORAGE":         2,
-    "RECEIVE_BOOT_COMPLETED":         2,
-    "FOREGROUND_SERVICE":             1,
-    "REQUEST_INSTALL_PACKAGES":       4,
-    "BIND_DEVICE_ADMIN":              5,
-    "SYSTEM_ALERT_WINDOW":            3,
-    "PACKAGE_USAGE_STATS":            2,
-    "HIDE_OVERLAY_WINDOWS":           2,
-    "ACCESS_WIFI_STATE":              1,
-    "CHANGE_WIFI_STATE":              2,
-    "BLUETOOTH_ADMIN":                2,
-    "NFC":                            1,
-    "DISABLE_KEYGUARD":               3,
-    "VIBRATE":                        0,   # low noise
-    "WAKE_LOCK":                      1,
+    "INTERNET": 1, "READ_SMS": 3, "RECEIVE_SMS": 3, "SEND_SMS": 3,
+    "READ_CONTACTS": 2, "WRITE_CONTACTS": 2, "ACCESS_FINE_LOCATION": 3,
+    "ACCESS_COARSE_LOCATION": 2, "RECORD_AUDIO": 4, "CAMERA": 3,
+    "READ_CALL_LOG": 3, "WRITE_CALL_LOG": 3, "PROCESS_OUTGOING_CALLS": 3,
+    "READ_PHONE_STATE": 2, "CALL_PHONE": 2, "READ_EXTERNAL_STORAGE": 2,
+    "WRITE_EXTERNAL_STORAGE": 2, "RECEIVE_BOOT_COMPLETED": 2,
+    "FOREGROUND_SERVICE": 1, "REQUEST_INSTALL_PACKAGES": 4,
+    "BIND_DEVICE_ADMIN": 5, "SYSTEM_ALERT_WINDOW": 3,
+    "PACKAGE_USAGE_STATS": 2, "ACCESS_WIFI_STATE": 1,
+    "CHANGE_WIFI_STATE": 2, "DISABLE_KEYGUARD": 3,
+    "QUERY_ALL_PACKAGES": 2, "HIDE_OVERLAY_WINDOWS": 2, "WAKE_LOCK": 1,
 }
 
+# FR-6 Suspicious APIs (each = 1 IOC)
 SUSPICIOUS_APIS: Dict[str, Tuple[int, str]] = {
-    # Process execution
-    "Ljava/lang/Runtime;->exec(":           (5, "Process Execution"),
-    "Ljava/lang/ProcessBuilder;":           (5, "Process Execution"),
-    # Reflection
-    "Ljava/lang/reflect/Method;->invoke(":  (3, "Reflection / Code Injection"),
-    "Ljava/lang/Class;->forName(":          (2, "Dynamic Class Loading"),
-    # Networking
-    "Ljava/net/Socket;":                    (3, "Raw Socket"),
-    "Ljava/net/ServerSocket;":              (3, "Server Socket (listener)"),
-    "Ljava/net/URL;->openConnection(":      (2, "URL Connection"),
-    "Ljava/net/HttpURLConnection;":         (2, "HTTP Connection"),
-    "Lokhttp3/":                            (2, "OkHttp"),
-    "Lcom/squareup/okhttp/":               (2, "OkHttp (legacy)"),
-    # WebView
-    "addJavascriptInterface":               (4, "WebView JS Bridge"),
-    "loadUrl":                              (2, "WebView loadUrl"),
-    "evaluateJavascript":                   (3, "WebView JS Eval"),
-    # Dynamic loading
-    "DexClassLoader":                       (4, "Dynamic DEX Loading"),
-    "PathClassLoader":                      (3, "Dynamic Class Loading"),
-    "dalvik/system/DexFile":               (4, "Direct DEX Access"),
-    # Crypto / obfuscation hints
-    "Ljavax/crypto/Cipher;":               (1, "Cryptographic Cipher"),
-    # Device admin / persistence
+    "Ljava/lang/Runtime;->exec(": (5, "Process Execution"),
+    "Ljava/lang/ProcessBuilder;": (5, "Process Execution"),
+    "Ljava/lang/reflect/Method;->invoke(": (3, "Reflection / Code Injection"),
+    "Ljava/lang/Class;->forName(": (2, "Dynamic Class Loading"),
+    "Ljava/net/Socket;": (3, "Raw Socket"),
+    "Ljava/net/ServerSocket;": (3, "Server Socket"),
+    "Ljava/net/URL;->openConnection(": (2, "URL Connection"),
+    "Ljava/net/HttpURLConnection;": (2, "HTTP Connection"),
+    "Lokhttp3/": (2, "OkHttp"),
+    "Lcom/squareup/okhttp/": (2, "OkHttp (legacy)"),
+    "addJavascriptInterface": (4, "WebView JS Bridge"),
+    "loadUrl": (2, "WebView loadUrl"),
+    "evaluateJavascript": (3, "WebView JS Eval"),
+    "DexClassLoader": (4, "Dynamic DEX Loading"),
+    "PathClassLoader": (3, "Dynamic Class Loading"),
+    "dalvik/system/DexFile": (4, "Direct DEX Access"),
+    "Ljavax/crypto/Cipher;": (1, "Cryptographic Cipher"),
     "Landroid/app/admin/DevicePolicyManager;": (4, "Device Admin API"),
-    "Landroid/content/pm/PackageInstaller;":   (3, "Package Installer API"),
-    # Accessibility abuse
-    "Landroid/accessibilityservice/":          (3, "Accessibility Service"),
+    "Landroid/content/pm/PackageInstaller;": (3, "Package Installer API"),
+    "Landroid/accessibilityservice/": (3, "Accessibility Service"),
 }
 
+# FR-5 C2 keywords (each unique match = 1 IOC)
 C2_KEYWORDS = [
-    "command", "shell", "exec", "payload", "bot", "socket",
-    "reverse", "backdoor", "c2", "cnc", "c&c", "admin", "control",
-    "upload", "exfil", "steal", "keylog", "intercept", "inject",
-    "beacon", "dropper", "loader", "implant", "rat", "trojan",
-    "download", "install", "update", "ping", "heartbeat",
+    "command","shell","exec","payload","bot","socket","reverse","backdoor",
+    "c2","cnc","c&c","admin","control","upload","exfil","steal","keylog",
+    "intercept","inject","beacon","dropper","loader","implant","rat","trojan",
+    "download","install","update","ping","heartbeat",
 ]
 
-EXPORTED_COMPONENT_SCORE = 2
-HARDCODED_IP_SCORE        = 3
-SUSPICIOUS_KEYWORD_SCORE  = 1   # per unique keyword found
-SUSPICIOUS_DOMAIN_SCORE   = 2
+SUSPICIOUS_TLDS = {".pw",".tk",".ml",".ga",".cf",".gq",".xyz", ".top",".ru",".cn",".online",".site",".live"}
+HARDCODED_IP_SCORE = 3
+EXPORTED_COMP_SCORE = 2
+SUSPICIOUS_DOM_SCORE = 2
+SUSPICIOUS_KW_SCORE = 1
 
-RISK_LEVELS = [(9, "HIGH", RED), (4, "MEDIUM", YELLOW), (0, "LOW", GREEN)]
+RISK_LEVELS = [(9,"HIGH",RED),(4,"MEDIUM",YELLOW),(0,"LOW",GREEN)]
 
+_IP_RE = re.compile(r'\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b')
+_URL_RE = re.compile(r'https?://[^\s\'"<>]{4,}', re.IGNORECASE)
+_DOM_RE = re.compile(r'\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|co|ru|cn|info|biz|xyz|top|pw|tk|ml|ga|cf|gq|online|site|club|app|dev|sh|live)\b', re.IGNORECASE)
+_PRIV_IP = re.compile(r'^(?:10\.\d+.\d+.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+.\d+|192\.168\.\d+.\d+|127\.\d+.\d+.\d+|0\.0\.0\.0)$')
 
-# ── Data containers ───────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# DATA MODEL
+# ══════════════════════════════════════════════════════════════════════════════
+
 @dataclass
 class AnalysisResult:
-    apk_path:          str = ""
-    package_name:      str = "unknown"
-    activities:        List[str] = field(default_factory=list)
-    services:          List[str] = field(default_factory=list)
-    receivers:         List[str] = field(default_factory=list)
-    providers:         List[str] = field(default_factory=list)
+    apk_path: str = ""
+    package_name: str = "unknown"
+    md5: str = ""
+    sha1: str = ""
+    sha256: str = ""
+    file_size_bytes: int = 0
+    timestamp: str = ""
+    activities: List[str] = field(default_factory=list)
+    services: List[str] = field(default_factory=list)
+    receivers: List[str] = field(default_factory=list)
+    providers: List[str] = field(default_factory=list)
     exported_components: List[str] = field(default_factory=list)
-    permissions:       List[str] = field(default_factory=list)
-    urls:              List[str] = field(default_factory=list)
-    ips:               List[str] = field(default_factory=list)
-    domains:           List[str] = field(default_factory=list)
-    suspicious_apis:   List[Tuple[str, str]] = field(default_factory=list)  # (api, category)
-    c2_keywords:       List[str] = field(default_factory=list)
-    risk_score:        int = 0
-    risk_breakdown:    List[Tuple[str, int]] = field(default_factory=list)
-    errors:            List[str] = field(default_factory=list)
-    analysis_method:   str = "androguard"
+    permissions: List[str] = field(default_factory=list)
+    urls: List[str] = field(default_factory=list)
+    ips: List[str] = field(default_factory=list)
+    domains: List[str] = field(default_factory=list)
+    suspicious_apis: List[Dict] = field(default_factory=list)
+    c2_keywords: List[str] = field(default_factory=list)
+    ioc_count: int = 0
+    risk_score: int = 0
+    risk_level: str = "LOW"
+    risk_breakdown: List[Dict] = field(default_factory=list)
+    jadx_findings: List[str] = field(default_factory=list)
+    jadx_used: bool = False
+    analysis_method: str = "strings"
+    errors: List[str] = field(default_factory=list)
 
+# ══════════════════════════════════════════════════════════════════════════════
+# MODULE 1 — FILE VALIDATION & HASHING
+# ══════════════════════════════════════════════════════════════════════════════
 
-# ── Validators ────────────────────────────────────────────────────────────────
 def validate_apk(path: str) -> bool:
-    if not os.path.isfile(path):
-        return False
-    if not zipfile.is_zipfile(path):
-        return False
+    """Checks if the path exists and is a valid zip archive hosting an Android manifest."""
+    if not os.path.isfile(path): return False
+    if not zipfile.is_zipfile(path): return False
     try:
         with zipfile.ZipFile(path) as z:
             names = z.namelist()
-        return "AndroidManifest.xml" in names or any(n.startswith("classes") for n in names)
+            return "AndroidManifest.xml" in names or any(n.startswith("classes") for n in names)
     except Exception:
         return False
 
+def hash_file(path: str) -> Tuple[str,str,str]:
+    """Generates MD5, SHA1, and SHA256 hashes for cryptographic identity verification."""
+    md5 = hashlib.md5()
+    sha1 = hashlib.sha1()
+    sha256 = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            md5.update(chunk)
+            sha1.update(chunk)
+            sha256.update(chunk)
+    return md5.hexdigest(), sha1.hexdigest(), sha256.hexdigest()
 
-# ── String extraction (fallback without androguard) ───────────────────────────
-_IP_RE  = re.compile(r'\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b')
-_URL_RE = re.compile(r'https?://[^\s\'"<>]{4,}', re.IGNORECASE)
-_DOM_RE = re.compile(r'\b(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|co|ru|cn|info|biz|xyz|top|pw|tk|ml|ga|cf|gq|online|site|club|app|dev|sh|live)\b', re.IGNORECASE)
+# ══════════════════════════════════════════════════════════════════════════════
+# MODULE 2 — ANDROGUARD PARSING
+# ══════════════════════════════════════════════════════════════════════════════
 
-PRIVATE_IP_RE = re.compile(
-    r'^(?:10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|127\.\d+\.\d+\.\d+|0\.0\.0\.0)$'
-)
+def parse_with_androguard(apk_path: str, result: AnalysisResult):
+    """Parses structural properties, structural architecture components, and extracts permissions."""
+    try:
+        from androguard.misc import AnalyzeAPK
+        a, d_list, dx = AnalyzeAPK(apk_path)
+        result.analysis_method = "androguard"
+        result.package_name = a.get_package() or "unknown"
+        result.activities = [str(x) for x in a.get_activities()]
+        result.services = [str(x) for x in a.get_services()]
+        result.receivers = [str(x) for x in a.get_receivers()]
+        result.providers = [str(x) for x in a.get_providers()]
+        result.permissions = [p.replace("android.permission.", "") for p in a.get_permissions()]
+        
+        # Parse exposed structure components dynamically
+        for tag in ['activity', 'service', 'receiver', 'provider']:
+            for item in a.get_android_manifest_xml().findall(f'.//{tag}'):
+                name = item.get('{http://schemas.android.com/apk/res/android}name')
+                exported = item.get('{http://schemas.android.com/apk/res/android}exported')
+                if exported == "true" and name:
+                    result.exported_components.append(f"{tag.upper()}: {name}")
+                    
+        scan_apis_androguard(dx, result)
+    except ImportError:
+        result.errors.append("Androguard not installed inside virtual environment — falling back to string mode.")
+    except Exception as e:
+        result.errors.append(f"Androguard structural extraction failure: {str(e)}")
+
+def scan_apis_androguard(dx, result: AnalysisResult):
+    """Utilizes Cross-References inside Dalvik analysis objects to map out explicit API targets."""
+    seen = set()
+    for pattern, (score, category) in SUSPICIOUS_APIS.items():
+        try:
+            for cls in dx.get_classes():
+                if pattern in cls.name and (pattern, category) not in seen:
+                    seen.add((pattern, category))
+                    result.suspicious_apis.append({"api": pattern.strip(";"), "category": category, "score": score})
+                    _add_score(result, f"API: {category}", score)
+                    break
+            for method in dx.find_methods(pattern):
+                if (pattern, category) not in seen:
+                    seen.add((pattern, category))
+                    m = method.get_method()
+                    label = f"{m.get_class_name()}->{m.get_name()}"
+                    result.suspicious_apis.append({"api": label, "category": category, "score": score})
+                    _add_score(result, f"API: {category}", score)
+        except Exception:
+            pass
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MODULE 3 — JADX-CLI DECOMPILATION (Source-Level Scanner)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def run_jadx(apk_path: str, result: AnalysisResult, jadx_bin: str = "jadx"):
+    """Invokes JADX command line suite to decompile and scan target application source blocks."""
+    jadx_path = shutil.which(jadx_bin) or (jadx_bin if os.path.isfile(jadx_bin) else None)
+    if not jadx_path:
+        result.errors.append(f"JADX executable missing at context target: {jadx_bin}")
+        return
+    
+    result.jadx_used = True
+    temp_out = f"jadx_out_{result.md5}"
+    try:
+        cmd = [jadx_path, "-d", temp_out, "--no-res", apk_path]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=True)
+        
+        # Shallow evaluation on directory structure output to scan text anomalies
+        for root, _, files in os.walk(temp_out):
+            for file in files:
+                if file.endswith(".java"):
+                    with open(os.path.join(root, file), 'r', errors='ignore') as f:
+                        content = f.read()
+                        if "loadLibrary" in content:
+                            result.jadx_findings.append(f"Native library invocation located inside java definitions: {file}")
+    except subprocess.TimeoutExpired:
+        result.errors.append("JADX processing exceeded maximum timeline window (Timeout).")
+    except Exception as e:
+        result.errors.append(f"JADX engine run error: {str(e)}")
+    finally:
+        if os.path.isdir(temp_out):
+            shutil.rmtree(temp_out)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MODULE 4 — STRING / NETWORK SCANNING
+# ══════════════════════════════════════════════════════════════════════════════
 
 def extract_strings_from_zip(apk_path: str) -> List[str]:
-    """Pull printable strings from all zip entries (DEX, assets, etc.)."""
+    """Fallback mechanism extracting asset string tables directly out of byte streams."""
     strings: List[str] = []
     try:
         with zipfile.ZipFile(apk_path) as z:
             for name in z.namelist():
                 try:
                     data = z.read(name)
-                    # grab runs of printable ASCII ≥ 6 chars
                     found = re.findall(rb'[\x20-\x7e]{6,}', data)
                     strings.extend(s.decode('ascii', errors='ignore') for s in found)
                 except Exception:
@@ -179,381 +255,241 @@ def extract_strings_from_zip(apk_path: str) -> List[str]:
         pass
     return strings
 
-
-# ── Manifest parsing (androguard) ─────────────────────────────────────────────
-def parse_with_androguard(apk_path: str, result: AnalysisResult):
-    from androguard.misc import AnalyzeAPK
-
-    a, d_list, dx = AnalyzeAPK(apk_path)
-    result.analysis_method = "androguard"
-
-    result.package_name = a.get_package() or "unknown"
-    result.activities   = [str(x) for x in a.get_activities()]
-    result.services     = [str(x) for x in a.get_services()]
-    result.receivers    = [str(x) for x in a.get_receivers()]
-    result.providers    = [str(x) for x in a.get_providers()]
-
-    # Exported components
-    for comp in result.activities + result.services + result.receivers:
-        try:
-            if a.get_declared_permissions_details():
-                pass
-        except Exception:
-            pass
-    # Use XML directly for exported flag
-    try:
-        from androguard.core.bytecodes.axml import AXMLPrinter
-        import xml.etree.ElementTree as ET
-
-        manifest_raw = a.get_android_manifest_xml()
-        tree = ET.fromstring(str(manifest_raw))
-        android_ns = "http://schemas.android.com/apk/res/android"
-        for tag in ("activity", "service", "receiver", "provider"):
-            for elem in tree.iter(tag):
-                exported = elem.get(f"{{{android_ns}}}exported", "").lower()
-                name     = elem.get(f"{{{android_ns}}}name", "")
-                intent   = elem.find("intent-filter")
-                if exported == "true" or (intent is not None and exported != "false"):
-                    if name:
-                        result.exported_components.append(f"{tag}: {name}")
-    except Exception:
-        pass
-
-    # Permissions
-    result.permissions = [p.replace("android.permission.", "")
-                          for p in a.get_permissions()]
-
-    # Strings from DEX
-    all_strings: List[str] = []
-    for d in (d_list if isinstance(d_list, list) else [d_list]):
-        if d is None:
-            continue
-        try:
-            for s in d.get_strings():
-                all_strings.append(str(s))
-        except Exception:
-            pass
-
-    scan_strings(all_strings, result)
-
-    # API analysis via androguard dx
-    if dx:
-        scan_apis_androguard(dx, result)
-
-
-def scan_apis_androguard(dx, result: AnalysisResult):
-    seen = set()
-    for pattern, (score, category) in SUSPICIOUS_APIS.items():
-        try:
-            # Search by class or method reference
-            for cls in dx.get_classes():
-                class_name = cls.name
-                if pattern in class_name:
-                    key = (pattern, category)
-                    if key not in seen:
-                        seen.add(key)
-                        result.suspicious_apis.append((pattern.strip(";->").split(";->")[-1] or pattern, category))
-                        result.risk_score += score
-                        result.risk_breakdown.append((f"API: {category}", score))
-                    break
-            for method in dx.find_methods(pattern):
-                key = (pattern, category)
-                if key not in seen:
-                    seen.add(key)
-                    m = method.get_method()
-                    label = f"{m.get_class_name()}->{m.get_name()}"
-                    result.suspicious_apis.append((label, category))
-                    result.risk_score += score
-                    result.risk_breakdown.append((f"API: {category}", score))
-        except Exception:
-            pass
-
-
-# ── String scanning ───────────────────────────────────────────────────────────
 def scan_strings(strings: List[str], result: AnalysisResult):
-    url_set     = set()
-    ip_set      = set()
-    domain_set  = set()
-    kw_set      = set()
-
+    """RegEx processor targeting URLs, host targets, explicit foreign loops, and tracking keywords."""
+    url_set, ip_set, domain_set, kw_set = set(), set(), set(), set()
+    combined_context = []
+    
     for s in strings:
-        # URLs
+        combined_context.append(s)
         for url in _URL_RE.findall(s):
             url_set.add(url[:120])
-
-        # IPs
         for ip in _IP_RE.findall(s):
-            if not PRIVATE_IP_RE.match(ip):
+            if not _PRIV_IP.match(ip):
                 ip_set.add(ip)
-
-        # Bare domains (not already captured in URL)
         for dom in _DOM_RE.findall(s):
-            if dom not in " ".join(url_set):
-                domain_set.add(dom.lower())
-
-        # C2 keywords (whole-word)
+            domain_set.add(dom.lower())
+        
         sl = s.lower()
         for kw in C2_KEYWORDS:
             if re.search(r'\b' + kw + r'\b', sl):
                 kw_set.add(kw)
-
-    result.urls    = sorted(url_set)
-    result.ips     = sorted(ip_set)
-    result.domains = sorted(domain_set)
-    result.c2_keywords = sorted(kw_set)
-
-    # Score IPs
-    for ip in result.ips:
-        result.risk_score += HARDCODED_IP_SCORE
-        result.risk_breakdown.append((f"Hardcoded IP: {ip}", HARDCODED_IP_SCORE))
-
-    # Score suspicious domains (non-mainstream TLDs / short names)
-    suspicious_tlds = {".pw", ".tk", ".ml", ".ga", ".cf", ".gq", ".xyz", ".top", ".ru", ".cn"}
-    for dom in result.domains:
-        if any(dom.endswith(t) for t in suspicious_tlds):
-            result.risk_score += SUSPICIOUS_DOMAIN_SCORE
-            result.risk_breakdown.append((f"Suspicious domain: {dom}", SUSPICIOUS_DOMAIN_SCORE))
-
-    # Score C2 keywords (cap contribution)
-    kw_score = min(len(result.c2_keywords) * SUSPICIOUS_KEYWORD_SCORE, 6)
-    if kw_score:
-        result.risk_score += kw_score
-        result.risk_breakdown.append((f"C2 keywords ({len(result.c2_keywords)} unique)", kw_score))
-
+                
+    result.urls = list(url_set)
+    result.ips = list(ip_set)
+    result.domains = list(domain_set)
+    result.c2_keywords = list(kw_set)
+    
+    # Calculate scores derived via flat string matches
+    if result.ips:
+        _add_score(result, f"Hardcoded IP Infrastructure detected ({len(result.ips)})", HARDCODED_IP_SCORE)
+    if any(any(d.endswith(tld) for tld in SUSPICIOUS_TLDS) for d in result.domains):
+        _add_score(result, "Suspicious Infrastructure TLD matched", SUSPICIOUS_DOM_SCORE)
+    if len(result.c2_keywords) >= 3:
+        _add_score(result, f"High volume C2 keywords discovered ({len(result.c2_keywords)})", SUSPICIOUS_KW_SCORE * 3)
 
 def scan_apis_strings(strings: List[str], result: AnalysisResult):
-    """Fallback API detection via string matching."""
+    """Processes flat code tokens for structural API targets when a full framework analysis isn't viable."""
     seen = set()
     combined = "\n".join(strings)
     for pattern, (score, category) in SUSPICIOUS_APIS.items():
         short = pattern.strip(";->").split("/")[-1].strip(";->") or pattern
-        if pattern in combined or short in combined:
-            if category not in seen:
-                seen.add(category)
-                result.suspicious_apis.append((short, category))
-                result.risk_score += score
-                result.risk_breakdown.append((f"API: {category}", score))
+        if (pattern in combined or short in combined) and category not in seen:
+            seen.add(category)
+            result.suspicious_apis.append({"api": short, "category": category, "score": score})
+            _add_score(result, f"API: {category}", score)
 
+# ══════════════════════════════════════════════════════════════════════════════
+# MODULE 5 — SCORING & COGNITION ENGINE
+# ══════════════════════════════════════════════════════════════════════════════
 
-# ── Permission scoring ────────────────────────────────────────────────────────
+def _add_score(result: AnalysisResult, label: str, pts: int):
+    """Enforces boundaries avoiding double counting the exact category metrics twice."""
+    if not any(r["finding"] == label for r in result.risk_breakdown):
+        result.risk_score += pts
+        result.risk_breakdown.append({"finding": label, "score": pts})
+
 def score_permissions(result: AnalysisResult):
+    """Maps configured weight metrics to targeted permissions flags."""
     for perm in result.permissions:
         short = perm.split(".")[-1]
         score = DANGEROUS_PERMISSIONS.get(short, 0)
         if score > 0:
-            result.risk_score += score
-            result.risk_breakdown.append((f"Permission: {short}", score))
-
+            _add_score(result, f"Permission: {short}", score)
 
 def score_exported(result: AnalysisResult):
+    """Weights interface points accessible externally by alternate application suites."""
     if result.exported_components:
-        total = min(len(result.exported_components) * EXPORTED_COMPONENT_SCORE, 8)
-        result.risk_score += total
-        result.risk_breakdown.append((f"Exported components ({len(result.exported_components)})", total))
+        total = min(len(result.exported_components) * EXPORTED_COMP_SCORE, 8)
+        _add_score(result, f"Exported components ({len(result.exported_components)})", total)
 
-
-# ── Report renderer ───────────────────────────────────────────────────────────
-def risk_colour(level: str):
-    if level == "HIGH":   return RED
-    if level == "MEDIUM": return YELLOW
-    return GREEN
-
-def render_report(result: AnalysisResult):
-    score = result.risk_score
-    risk_label, risk_col = "LOW", GREEN
-    for threshold, label, colour in RISK_LEVELS:
-        if score >= threshold:
-            risk_label, risk_col = label, colour
+def finalise_risk(result: AnalysisResult):
+    """Applies metric classification windows to normalize numerical outputs into simple profiles."""
+    for threshold, label, _ in RISK_LEVELS:
+        if result.risk_score >= threshold:
+            result.risk_level = label
             break
+            
+    result.ioc_count = (
+        sum(1 for p in result.permissions if DANGEROUS_PERMISSIONS.get(p.split(".")[-1], 0) > 0) +
+        len(result.ips) +
+        len(result.suspicious_apis) +
+        len(result.c2_keywords) +
+        sum(1 for d in result.domains if any(d.endswith(t) for t in SUSPICIOUS_TLDS)) +
+        len(result.exported_components) +
+        len(result.jadx_findings)
+    )
 
-    width = 66
+# ══════════════════════════════════════════════════════════════════════════════
+# MODULE 6 & 7 — REPORTS GENERATION
+# ══════════════════════════════════════════════════════════════════════════════
 
-    def hr(char="─"):
-        return gray(char * width)
+def export_json(result: AnalysisResult, out_path: str):
+    """Writes standardized execution tracking instances cleanly onto a filesystem structure."""
+    with open(out_path, "w") as f:
+        json.dump(asdict(result), f, indent=2)
+    print(green(f"[+] JSON forensic report built completely → {out_path}"))
 
-    def section(title):
-        return f"\n{bold(cyan('▸ ' + title))}\n{hr()}"
+def export_html(result: AnalysisResult, out_path: str):
+    """Builds an isolated HTML document capturing analytical output records."""
+    html_template = """<!DOCTYPE html>
+<html>
+<head>
+    <title>Triage Report: {pkg}</title>
+    <style>
+        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; margin: 30px; background: #f9f9f9; color: #333; }}
+        .card {{ background: white; padding: 25px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); margin-bottom: 20px; }}
+        h1, h2 {{ color: #111; margin-top: 0; }}
+        .badge {{ padding: 6px 12px; border-radius: 20px; font-weight: bold; font-size: 14px; display: inline-block; }}
+        .HIGH {{ background: #ffd1d1; color: #bc0000; }}
+        .MEDIUM {{ background: #ffeaa7; color: #d63031; }}
+        .LOW {{ background: #d4edda; color: #155724; }}
+        table {{ width: 100%; border-collapse: collapse; margin-top: 15px; }}
+        th, td {{ padding: 12px; text-align: left; border-bottom: 1px solid #eee; }}
+        th {{ background: #f4f5f7; font-weight: 600; }}
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1>APK Forensic Analysis Summary</h1>
+        <p><strong>Package Target:</strong> {pkg}</p>
+        <p><strong>Security Profile Flag:</strong> <span class="badge {level}">{level}</span></p>
+        <p><strong>Calculated Score Assessment:</strong> {score} Points</p>
+        <p><strong>Identified Indicators Count:</strong> {ioc}</p>
+    </div>
+    <div class="card">
+        <h2>Breakdown Matrix Matrix</h2>
+        <table>
+            <tr><th>Vector / Context Rule Triggered</th><th>Score Contribution</th></tr>
+            {matrix_rows}
+        </table>
+    </div>
+</body>
+</html>"""
+    
+    rows = ""
+    for r in result.risk_breakdown:
+        rows += f"<tr><td>{r['finding']}</td><td>+{r['score']}</td></tr>"
+        
+    compiled = html_template.format(
+        pkg=result.package_name,
+        level=result.risk_level,
+        score=result.risk_score,
+        ioc=result.ioc_count,
+        matrix_rows=rows if rows else "<tr><td colspan='2'>No structural indicators scored.</td></tr>"
+    )
+    with open(out_path, "w") as f:
+        f.write(compiled)
+    print(green(f"[+] Static triage UI framework rendered successfully → {out_path}"))
 
-    apk_path = result.apk_path
+# ══════════════════════════════════════════════════════════════════════════════
+# MODULE 8 & 9 — ENGINE TERMINAL LAYOUT AND ENGINE PIPELINE ORCHESTRATION
+# ══════════════════════════════════════════════════════════════════════════════
 
-    with open(apk_path, "rb") as f:
-        file_bytes = f.read()
-        md5_hash = hashlib.md5(file_bytes).hexdigest()
-        sha1_hash = hashlib.sha1(file_bytes).hexdigest()
-        sha256_hash = hashlib.sha256(file_bytes).hexdigest()
+def render_terminal(result: AnalysisResult):
+    """Prints a styled summary of findings directly to the terminal."""
+    W = 66
+    hr = lambda c="─": gray(c * W)
+    sec = lambda t: f"\n{bold(cyan('▸ ' + t))}\n{hr()}"
+    
+    lv = result.risk_level
+    lvc = RED if lv == "HIGH" else (YELLOW if lv == "MEDIUM" else GREEN)
+    
+    print(sec("Analysis Summary Output"))
+    print(f"Target App Identity  : {bold(result.package_name)}")
+    print(f"Cryptographic MD5    : {gray(result.md5)}")
+    print(f"Execution Model Mode : {bold(result.analysis_method.upper())}")
+    print(f"Risk Class Context   : {col(lv, lvc)} ({result.risk_score} points)")
+    print(f"Total Confirmed IOCs : {bold(str(result.ioc_count))}")
+    print(hr())
 
-    lines = []
-    lines.append("")
-    lines.append(bold(white := f"{'':>2}{'═' * (width - 4)}" ))
-    lines.append(bold(f"{'':>2}{'APK FORENSICS REPORT':^{width - 4}}"))
-    lines.append(bold(white))
-    lines.append(hr("─"))
-
-    lines.append(f"  {gray('File   :')} {result.apk_path}")
-    lines.append(f"  {gray('Package:')} {bold(result.package_name)}")
-    lines.append(f"  {gray('Method :')} {result.analysis_method}")
-    lines.append(f"  {gray('MD5    :')} {md5_hash}")
-    lines.append(f"  {gray('SHA-1  :')} {sha1_hash}")
-    lines.append(f"  {gray('SHA-256:')} {sha256_hash}")
-    lines.append(hr("─"))
-
-    # ── Permissions
-    lines.append(section("PERMISSIONS"))
-    if result.permissions:
-        for p in sorted(result.permissions):
-            short = p.split(".")[-1]
-            score_p = DANGEROUS_PERMISSIONS.get(short, 0)
-            indicator = red("  ⚠ ") if score_p >= 3 else (yellow(" △ ") if score_p >= 1 else gray("   "))
-            lines.append(f"  {indicator}{p}")
-    else:
-        lines.append(f"  {gray('(none found)')}")
-
-    # ── Components
-    lines.append(section("MANIFEST COMPONENTS"))
-    for kind, items in [("Activities", result.activities), ("Services", result.services),
-                        ("Receivers", result.receivers), ("Providers", result.providers)]:
-        if items:
-            lines.append(f"  {gray(kind+':')} {len(items)}")
-            for c in items[:6]:
-                lines.append(f"    {gray('·')} {c}")
-            if len(items) > 6:
-                lines.append(f"    {gray(f'... and {len(items)-6} more')}")
-
-    if result.exported_components:
-        lines.append(f"\n  {yellow('Exported components (attack surface):')}")
-        for e in result.exported_components[:10]:
-            lines.append(f"    {yellow('→')} {e}")
-        if len(result.exported_components) > 10:
-            lines.append(f"    {gray(f'... and {len(result.exported_components)-10} more')}")
-
-    # ── Network indicators
-    lines.append(section("NETWORK INDICATORS"))
-    if result.urls:
-        lines.append(f"  {gray('URLs:')}")
-        for u in result.urls[:15]:
-            lines.append(f"    {cyan('→')} {u}")
-        if len(result.urls) > 15:
-            lines.append(f"    {gray(f'... and {len(result.urls)-15} more')}")
-    if result.ips:
-        lines.append(f"  {gray('Hardcoded IPs:')}")
-        for ip in result.ips:
-            lines.append(f"    {red('→')} {ip}")
-    if result.domains:
-        lines.append(f"  {gray('Domains:')}")
-        for d in result.domains[:15]:
-            lines.append(f"    {yellow('→')} {d}")
-        if len(result.domains) > 15:
-            lines.append(f"    {gray(f'... and {len(result.domains)-15} more')}")
-    if not (result.urls or result.ips or result.domains):
-        lines.append(f"  {gray('(none found)')}")
-
-    # ── C2 keywords
-    lines.append(section("C2 / SUSPICIOUS KEYWORDS"))
-    if result.c2_keywords:
-        kws = "  " + "  ".join(red(k) for k in result.c2_keywords)
-        lines.append(kws)
-    else:
-        lines.append(f"  {gray('(none found)')}")
-
-    # ── Suspicious APIs
-    lines.append(section("SUSPICIOUS API CALLS"))
-    if result.suspicious_apis:
-        by_cat: Dict[str, List[str]] = {}
-        for api, cat in result.suspicious_apis:
-            by_cat.setdefault(cat, []).append(api)
-        for cat, apis in by_cat.items():
-            lines.append(f"  {yellow(cat)}:")
-            for a in apis[:5]:
-                lines.append(f"    {red('✗')} {a}")
-    else:
-        lines.append(f"  {gray('(none found)')}")
-
-    # ── Score breakdown
-    lines.append(section("RISK SCORE BREAKDOWN"))
-    if result.risk_breakdown:
-        breakdown_sorted = sorted(result.risk_breakdown, key=lambda x: -x[1])
-        for finding, pts in breakdown_sorted[:12]:
-            bar = "█" * min(pts, 10)
-            colour = RED if pts >= 4 else (YELLOW if pts >= 2 else GRAY)
-            lines.append(f"  {gray(f'{pts:+3d}')}  {col(bar, colour)}  {finding}")
-        if len(result.risk_breakdown) > 12:
-            lines.append(f"  {gray(f'  ... and {len(result.risk_breakdown)-12} more findings')}")
-    else:
-        lines.append(f"  {gray('(no scored findings)')}")
-
-    # ── Final verdict
-    lines.append(f"\n{hr('═')}")
-    lines.append(f"  {'RISK SCORE':.<20} {bold(str(score))}")
-    lines.append(f"  {'RISK LEVEL':.<20} {bold(col(risk_label, risk_col))}")
-    lines.append(hr('═'))
-
-    if result.errors:
-        lines.append(f"\n{gray('Analysis warnings:')}")
-        for e in result.errors:
-            lines.append(f"  {gray('!')} {gray(e)}")
-
-    lines.append("")
-    print("\n".join(lines))
-
-
-# ── Orchestrator ──────────────────────────────────────────────────────────────
-def analyse(apk_path: str) -> AnalysisResult:
-    result = AnalysisResult(apk_path=apk_path)
-
-    if not validate_apk(apk_path):
-        print(red(f"[ERROR] '{apk_path}' is not a valid APK file."))
-        sys.exit(1)
-
-    print(cyan(f"[*] Loading APK: {apk_path}"))
-
-    # Try androguard first, fall back to raw zip string extraction
-    try:
-        print(cyan("[*] Running androguard analysis …"))
-        parse_with_androguard(apk_path, result)
-    except Exception as e:
-        result.errors.append(f"Androguard failed: {e}; falling back to zip/string scan")
-        result.analysis_method = "zip+string (fallback)"
-        print(yellow(f"[!] Androguard error — falling back to string extraction: {e}"))
-        strings = extract_strings_from_zip(apk_path)
-        scan_strings(strings, result)
+def analyse(apk_path: str, jadx_bin: Optional[str] = None) -> AnalysisResult:
+    """Core analysis orchestrator tying all modules together."""
+    result = AnalysisResult(
+        apk_path=apk_path,
+        timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        file_size_bytes=os.path.getsize(apk_path),
+    )
+    
+    # 1. Capture Identity Signature
+    result.md5, result.sha1, result.sha256 = hash_file(apk_path)
+    
+    # 2. Extract Structure components via Androguard 
+    parse_with_androguard(apk_path, result)
+    
+    # 3. Pull file strings data blocks
+    strings = extract_strings_from_zip(apk_path)
+    scan_strings(strings, result)
+    
+    # Fallback to string scanning for APIs if Androguard wasn't available
+    if result.analysis_method == "strings":
         scan_apis_strings(strings, result)
-
-    print(cyan("[*] Scoring findings …"))
+        
+    # 4. If requested, parse decompilation 
+    if jadx_bin:
+        run_jadx(apk_path, result, jadx_bin)
+        
+    # 5. Core logic calculations evaluation closure
     score_permissions(result)
     score_exported(result)
-
-    # De-dup risk breakdown
-    seen_labels = {}
-    clean = []
-    for label, pts in result.risk_breakdown:
-        if label not in seen_labels:
-            seen_labels[label] = pts
-            clean.append((label, pts))
-    result.risk_breakdown = clean
-
+    finalise_risk(result)
+    
     return result
 
-
-# ── Entry point ───────────────────────────────────────────────────────────────
 def main():
-    if len(sys.argv) < 2:
-        print(f"{bold('Usage:')}  python3 main.py <path_to.apk>")
+    parser = argparse.ArgumentParser(description="APK Static Forensics Tool Engine")
+    parser.add_argument("apk", help="Path to target package archive asset")
+    parser.add_argument("--json", action="store_true", help="Build out analytical raw JSON dataset object")
+    parser.add_argument("--html", action="store_true", help="Compile human readable HTML profile summary documentation sheet")
+    parser.add_argument("--jadx", metavar="PATH", help="Explicit configuration link location referencing compilation assets directory structure")
+    parser.add_argument("--out", metavar="DIR", default=".", help="Target tracking location directory tree")
+    
+    args = parser.parse_args()
+    
+    if not validate_apk(args.apk):
+        print(red(f"[-] Evaluation context target does not present structural properties expected of clear APK contents: {args.apk}"))
         sys.exit(1)
-
-    apk_path = sys.argv[1]
+        
+    print(cyan(f"[*] Beginning active binary inspection processing context: {args.apk}"))
+    
     try:
-        result = analyse(apk_path)
-        render_report(result)
-    except SystemExit:
-        raise
-    except KeyboardInterrupt:
-        print(yellow("\n[!] Interrupted."))
-        sys.exit(1)
-    except Exception as e:
-        print(red(f"[FATAL] Unexpected error: {e}"))
+        analysis_data_model = analyse(args.apk, args.jadx)
+        render_terminal(analysis_data_model)
+        
+        if args.json:
+            export_json(analysis_data_model, os.path.join(args.out, f"forensic_report_{analysis_data_model.md5}.json"))
+        if args.html:
+            export_html(analysis_data_model, os.path.join(args.out, f"forensic_report_{analysis_data_model.md5}.html"))
+            
+        if analysis_data_model.errors:
+            print(yellow(f"\n[!] Complete Execution tracking reported context processing warnings ({len(analysis_data_model.errors)}):"))
+            for err in analysis_data_model.errors:
+                print(gray(f"  - {err}"))
+                
+    except Exception as fatal_err:
+        print(red(f"[-] Forensic scanning pipeline broken by critical failure scenario: {str(fatal_err)}"))
         traceback.print_exc()
         sys.exit(2)
-
 
 if __name__ == "__main__":
     main()
